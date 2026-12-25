@@ -2,7 +2,9 @@ package payments
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -17,7 +19,13 @@ const (
 	PathQKDHybrid         = "qkd_hybrid"
 	PathFallbackExhausted = "pqc_fallback_exhausted"
 	PathFallbackError     = "pqc_fallback_error"
+	PathResealed          = "pqc_resealed"
 )
+
+// ErrQKDKeyUnavailable means the envelope is authentic but the recipient could
+// not get its QKD key. Nothing was settled, so the sender can seal the same
+// instruction again without QKD.
+var ErrQKDKeyUnavailable = errors.New("qkd_key_unavailable")
 
 // Settlement is the processor's record of one accepted instruction.
 type Settlement struct {
@@ -47,6 +55,8 @@ type Processor struct {
 	Clock     func() time.Time
 
 	mu          sync.Mutex
+	byEnvelope  map[[sha256.Size]byte]Settlement
+	inFlight    map[[sha256.Size]byte]chan struct{}
 	byIdem      map[string]idemRecord
 	byE2E       map[string]string
 	balances    map[string]int64
@@ -61,8 +71,11 @@ func NewProcessor(recipient *crypto.Identity, directory map[string]*crypto.Publi
 		QKD:       qkdSource,
 		Clock:     func() time.Time { return time.Now().UTC() },
 		byIdem:    make(map[string]idemRecord),
-		byE2E:     make(map[string]string),
-		balances:  make(map[string]int64),
+
+		byEnvelope: make(map[[sha256.Size]byte]Settlement),
+		inFlight:   make(map[[sha256.Size]byte]chan struct{}),
+		byE2E:      make(map[string]string),
+		balances:   make(map[string]int64),
 	}
 }
 
@@ -139,7 +152,75 @@ func Seal(ctx context.Context, mode crypto.Mode, sender *crypto.Identity, recipi
 	}
 }
 
-// Process opens the envelope, validates the instruction, and settles it.
+// Submit seals inst, delivers it, and returns the settlement. If the recipient
+// cannot get the QKD key, because the KMS failed after sealing, Submit seals the
+// same instruction in pure PQC and delivers it once more. The idempotency key is
+// the same, so the second delivery cannot pay twice.
+func Submit(ctx context.Context, mode crypto.Mode, sender *crypto.Identity, recipient *crypto.PublicIdentity, inst Instruction, src *qkd.Source, tel *qkd.Telemetry, deliver func(context.Context, *crypto.Envelope) (Settlement, error)) (Settlement, *crypto.Envelope, string, error) {
+	env, path, err := Seal(ctx, mode, sender, recipient, inst, src, tel)
+	if err != nil {
+		return Settlement{}, nil, path, err
+	}
+	st, err := deliver(ctx, env)
+	if !errors.Is(err, ErrQKDKeyUnavailable) {
+		return st, env, path, err
+	}
+	if tel != nil {
+		tel.PQCResealed.Add(1)
+	}
+	env, _, err = Seal(ctx, crypto.ModePQC, sender, recipient, inst, nil, nil)
+	if err != nil {
+		return Settlement{}, nil, PathResealed, err
+	}
+	st, err = deliver(ctx, env)
+	return st, env, PathResealed, err
+}
+
+// claim returns the settlement of an envelope that was already processed, or
+// reserves it for the caller. Copies that arrive meanwhile wait: the QKD key of
+// a hybrid envelope is delivered once, so only one of them can open it.
+func (p *Processor) claim(ctx context.Context, digest [sha256.Size]byte) (st Settlement, settled bool, release func(), err error) {
+	for {
+		p.mu.Lock()
+		if st, ok := p.byEnvelope[digest]; ok {
+			p.mu.Unlock()
+			st.Replayed = true
+			return st, true, nil, nil
+		}
+		busy, ok := p.inFlight[digest]
+		if !ok {
+			done := make(chan struct{})
+			p.inFlight[digest] = done
+			p.mu.Unlock()
+			return Settlement{}, false, func() {
+				p.mu.Lock()
+				delete(p.inFlight, digest)
+				p.mu.Unlock()
+				close(done)
+			}, nil
+		}
+		p.mu.Unlock()
+		select {
+		case <-busy:
+		case <-ctx.Done():
+			return Settlement{}, false, nil, ctx.Err()
+		}
+	}
+}
+
+func (p *Processor) fetchKey(ctx context.Context, keyID string) ([]byte, error) {
+	if p.QKD == nil {
+		return nil, fmt.Errorf("hybrid envelope requires a QKD source")
+	}
+	mat, err := p.QKD.Fetch(ctx, keyID)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrQKDKeyUnavailable, err)
+	}
+	return mat.Key, nil
+}
+
+// Process opens the envelope, validates the instruction, and settles it. The
+// same envelope again returns the first settlement, however late it arrives.
 func (p *Processor) Process(ctx context.Context, env *crypto.Envelope) (Settlement, error) {
 	if env == nil {
 		return Settlement{}, fmt.Errorf("envelope is required")
@@ -148,27 +229,20 @@ func (p *Processor) Process(ctx context.Context, env *crypto.Envelope) (Settleme
 	if !ok {
 		return Settlement{}, fmt.Errorf("unknown sender %q", env.SenderID)
 	}
-	var qkdKey []byte
-	if env.Mode == crypto.ModeHybrid {
-		if p.QKD == nil {
-			return Settlement{}, fmt.Errorf("hybrid envelope requires a QKD source")
-		}
-		mat, err := p.QKD.Fetch(ctx, env.QKDKeyID)
-		if err != nil {
-			return Settlement{}, fmt.Errorf("qkd dec_keys: %w", err)
-		}
-		qkdKey = mat.Key
+	digest := env.Digest()
+	prior, settled, release, err := p.claim(ctx, digest)
+	if err != nil || settled {
+		return prior, err
 	}
-	plain, err := crypto.Open(p.Recipient, sender, env, qkdKey)
+	defer release()
+	plain, err := crypto.OpenWith(p.Recipient, sender, env, func(keyID string) ([]byte, error) {
+		return p.fetchKey(ctx, keyID)
+	})
 	if err != nil {
 		return Settlement{}, err
 	}
 	inst, err := ParseInstruction(plain)
 	if err != nil {
-		return Settlement{}, err
-	}
-	now := p.Clock()
-	if err := inst.Validate(now); err != nil {
 		return Settlement{}, err
 	}
 	if inst.DebtorKey != env.SenderID {
@@ -179,6 +253,15 @@ func (p *Processor) Process(ctx context.Context, env *crypto.Envelope) (Settleme
 	}
 	fp, err := inst.Fingerprint()
 	if err != nil {
+		return Settlement{}, err
+	}
+	// A payment that already settled is answered before the replay window is
+	// checked: a client that retries late must learn that the money moved.
+	if out, ok := p.settledAs(inst.IdempotencyKey, fp); ok {
+		return out, nil
+	}
+	now := p.Clock()
+	if err := inst.Validate(now); err != nil {
 		return Settlement{}, err
 	}
 
@@ -224,8 +307,21 @@ func (p *Processor) Process(ctx context.Context, env *crypto.Envelope) (Settleme
 	}
 	p.byIdem[inst.IdempotencyKey] = idemRecord{fingerprint: fp, settlement: st}
 	p.byE2E[inst.EndToEndID] = st.PaymentID
+	p.byEnvelope[digest] = st
 	p.settlements = append(p.settlements, st)
 	return st, nil
+}
+
+func (p *Processor) settledAs(idempotencyKey, fingerprint string) (Settlement, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	rec, ok := p.byIdem[idempotencyKey]
+	if !ok || rec.fingerprint != fingerprint {
+		return Settlement{}, false
+	}
+	out := rec.settlement
+	out.Replayed = true
+	return out, true
 }
 
 // DecodeEnvelope parses a JSON envelope.

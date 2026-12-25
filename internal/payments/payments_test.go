@@ -246,6 +246,100 @@ func TestKMSUnreachableFallsBack(t *testing.T) {
 	}
 }
 
+func TestKMSLostAfterSealingStillSettles(t *testing.T) {
+	fx := setup(t, qkd.SimulatorConfig{InitialKeys: 8, KeysPerSec: 0}, 0)
+	ctx := context.Background()
+	const n = 6
+	for i := 1; i <= n; i++ {
+		if i == 2 {
+			_ = fx.kms.Close() // three keys are still cached on the debtor side
+		}
+		st, env, path, err := Submit(ctx, crypto.ModeHybrid, fx.debtor, fx.cPub, sampleInst(i), fx.src, fx.tel, fx.proc.Process)
+		if err != nil || st.Replayed {
+			t.Fatalf("payment %d path=%s: %+v %v", i, path, st, err)
+		}
+		if i > 1 && env.Mode != crypto.ModePQC {
+			t.Fatalf("payment %d settled in %s without a KMS", i, env.Mode)
+		}
+	}
+	if fx.proc.SettledCount() != n || fx.proc.Balance("SAE-DEBTOR") != 1_000_000-n*150 {
+		t.Fatalf("settled %d, balance %d", fx.proc.SettledCount(), fx.proc.Balance("SAE-DEBTOR"))
+	}
+	snap := fx.tel.Snapshot()
+	if snap.PQCResealed != 3 || snap.PQCFallbackError != 2 {
+		t.Fatalf("telemetry %+v", snap)
+	}
+}
+
+func TestHybridRetrySurvivesSingleUseKey(t *testing.T) {
+	fx := setup(t, qkd.SimulatorConfig{InitialKeys: 8, KeysPerSec: 0}, 0)
+	ctx := context.Background()
+	env, _, err := Seal(ctx, crypto.ModeHybrid, fx.debtor, fx.cPub, sampleInst(1), fx.src, fx.tel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const n = 8
+	var wg sync.WaitGroup
+	var commits atomic.Int64
+	wg.Add(n)
+	for i := 0; i < n; i++ {
+		go func() {
+			defer wg.Done()
+			st, err := fx.proc.Process(ctx, env)
+			if err != nil {
+				t.Errorf("process: %v", err)
+				return
+			}
+			if !st.Replayed {
+				commits.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	if commits.Load() != 1 || fx.proc.SettledCount() != 1 {
+		t.Fatalf("commits=%d settled=%d", commits.Load(), fx.proc.SettledCount())
+	}
+}
+
+func TestLateRetryLearnsThePaymentSettled(t *testing.T) {
+	fx := setup(t, qkd.SimulatorConfig{InitialKeys: 4, KeysPerSec: 0}, 0)
+	ctx := context.Background()
+	inst := sampleInst(1)
+	env, _, _ := Seal(ctx, crypto.ModePQC, fx.debtor, fx.cPub, inst, nil, nil)
+	if _, err := fx.proc.Process(ctx, env); err != nil {
+		t.Fatal(err)
+	}
+	fx.proc.Clock = func() time.Time { return time.Now().Add(time.Hour) }
+	sealedAgain, _, _ := Seal(ctx, crypto.ModePQC, fx.debtor, fx.cPub, inst, nil, nil)
+	for name, e := range map[string]*crypto.Envelope{"same envelope": env, "sealed again": sealedAgain} {
+		if st, err := fx.proc.Process(ctx, e); err != nil || !st.Replayed {
+			t.Fatalf("%s: %+v %v", name, st, err)
+		}
+	}
+	unknown, _, _ := Seal(ctx, crypto.ModePQC, fx.debtor, fx.cPub, sampleInst(2), nil, nil)
+	if _, err := fx.proc.Process(ctx, unknown); err == nil {
+		t.Fatal("a payment first seen outside the window settled")
+	}
+}
+
+func TestForgedEnvelopeDoesNotUseUpAKey(t *testing.T) {
+	fx := setup(t, qkd.SimulatorConfig{InitialKeys: 8, KeysPerSec: 0}, 0)
+	ctx := context.Background()
+	env, _, err := Seal(ctx, crypto.ModeHybrid, fx.debtor, fx.cPub, sampleInst(1), fx.src, fx.tel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	forged := *env
+	forged.MLDSASig = bytes.Clone(env.MLDSASig)
+	forged.MLDSASig[0] ^= 0x01
+	if _, err := fx.proc.Process(ctx, &forged); err == nil {
+		t.Fatal("forged envelope accepted")
+	}
+	if _, err := fx.proc.Process(ctx, env); err != nil {
+		t.Fatalf("the genuine envelope lost its key: %v", err)
+	}
+}
+
 func TestConcurrentBurst(t *testing.T) {
 	fx := setup(t, qkd.SimulatorConfig{InitialKeys: 256, KeysPerSec: 200, MaxKeyCount: 512}, 0)
 	ctx := context.Background()
@@ -364,5 +458,25 @@ func TestStaleTimestampRejected(t *testing.T) {
 	}
 	if _, err := fx.proc.Process(context.Background(), env); err == nil {
 		t.Fatal("stale timestamp accepted")
+	}
+}
+
+func TestHTTPKeyUnavailableIs503(t *testing.T) {
+	fx := setup(t, qkd.SimulatorConfig{InitialKeys: 8, KeysPerSec: 0}, 0)
+	env, _, err := Seal(context.Background(), crypto.ModeHybrid, fx.debtor, fx.cPub, sampleInst(1), fx.src, fx.tel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = fx.kms.Close()
+	ts := httptest.NewServer((&Server{Processor: fx.proc, Telemetry: fx.tel}).Handler())
+	t.Cleanup(ts.Close)
+	body, _ := json.Marshal(env)
+	resp, err := http.Post(ts.URL+"/v1/payments", "application/json", bytes.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("status %d", resp.StatusCode)
 	}
 }

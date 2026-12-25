@@ -2,6 +2,7 @@ package payments
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 
@@ -37,6 +38,7 @@ func (s *Server) metrics(w http.ResponseWriter, _ *http.Request) {
 		"qkd_hybrid_used":        snap.QKDHybridUsed,
 		"pqc_fallback_exhausted": snap.PQCFallbackExhausted,
 		"pqc_fallback_error":     snap.PQCFallbackError,
+		"pqc_resealed":           snap.PQCResealed,
 	})
 }
 
@@ -60,6 +62,9 @@ func (s *Server) pay(w http.ResponseWriter, r *http.Request) {
 		code := http.StatusUnprocessableEntity
 		if err.Error() == "idempotency_key_conflict" {
 			code = http.StatusConflict
+		}
+		if errors.Is(err, ErrQKDKeyUnavailable) {
+			code = http.StatusServiceUnavailable
 		}
 		writeJSON(w, code, map[string]string{"error": err.Error()})
 		return

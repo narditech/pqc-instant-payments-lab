@@ -4,7 +4,7 @@ A local reference lab for a hybrid post-quantum and QKD security layer on instan
 
 This is a learning project. The payment instructions, SAE identifiers, and balances are made up. Nothing here is connected to Pix SPI, TIPS, a bank, or a QKD vendor, and nothing here is a production payment or TLS stack.
 
-The whole design in one sentence: **each payment is sealed under a fresh KEM, authenticated with the suite's signature, settled exactly once by idempotency key and end-to-end ID, and if the QKD key pool is empty or the KMS is slow or unreachable the sealer falls back to pure PQC instead of dropping the payment.**
+The whole design in one sentence: **each payment is sealed under a fresh KEM, authenticated with the suite's signature, settled exactly once by idempotency key and end-to-end ID, and if the QKD key pool is empty or the KMS is slow or unreachable the payment goes out in pure PQC instead of being dropped.**
 
 ## What it does
 
@@ -12,7 +12,7 @@ The whole design in one sentence: **each payment is sealed under a fresh KEM, au
 2. The debtor seals an ISO-20022 / Pix-inspired instruction: end-to-end ID, idempotency key, integer minor-unit amount, currency, debtor/creditor keys, timestamp.
 3. Hybrid mode combines X25519, ML-KEM-768, and optional QKD key bytes with HKDF-SHA256, then signs with both Ed25519 and ML-DSA-65.
 4. A local ETSI GS QKD 014 simulator serves `/status`, `/enc_keys`, and `/dec_keys`, with a finite generation rate, a bounded pool, and SAE-side batching.
-5. The creditor verifies signatures, opens AES-256-GCM, checks the replay window, and settles. A repeated idempotency key with the same payload is a replay; the same key with a different payload is a conflict; a reused end-to-end ID is rejected.
+5. The creditor verifies signatures, fetches the QKD key, opens AES-256-GCM, checks the replay window, and settles. If the KMS cannot deliver the key any more, nothing settles, the creditor answers `qkd_key_unavailable`, and the debtor seals the same instruction in pure PQC. A repeated idempotency key with the same payload is a replay; the same key with a different payload is a conflict; a reused end-to-end ID is rejected.
 
 ## Architecture
 
@@ -64,7 +64,7 @@ The serve path is a lab endpoint. It has no authentication.
 
 ## Measured results
 
-Recorded on this lab environment: linux/amd64, Go 1.22.2, Intel Xeon, `go run ./cmd/bench -n 250 -warmup 15`. Latency is seal + open + settle, including local KMS HTTP for hybrid. Wire size is the JSON envelope.
+Recorded at commit `934a5e5` on this lab environment: linux/amd64, Go 1.22.2, Intel Xeon, `go run ./cmd/bench -n 250 -warmup 15`. Latency is seal + open + settle, including local KMS HTTP for hybrid. Wire size is the JSON envelope.
 
 | Scenario | ok | fail | p50 | p95 | p99 | tx/s | wire bytes | qkd_hybrid_used | pqc_fallback_exhausted | pqc_fallback_error |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -95,9 +95,13 @@ These numbers describe this process on this machine. They are not a capacity cla
 - Idempotent retry returns the original settlement and does not move the balance twice.
 - Same idempotency key with a different amount is `idempotency_key_conflict`.
 - Reused end-to-end ID with a new idempotency key is rejected.
-- Stale timestamps outside the five-minute window are rejected.
+- New payments with timestamps outside the five-minute window are rejected.
 - QKD pool exhaustion increments `pqc_fallback_exhausted` and still settles every payment.
 - KMS timeout and unreachable KMS increment `pqc_fallback_error` and still settle.
+- A KMS lost after sealing, while the debtor still has cached keys, increments `pqc_resealed` and still settles.
+- `dec_keys` delivers each key once, as ETSI GS QKD 014 specifies, so a retried hybrid envelope is recognized by its digest and a forged one never reaches the KMS.
+- A retry after the five-minute window returns the original settlement; a payment first seen after it is rejected.
+- During a KMS outage only one caller per second waits for the timeout.
 - Concurrent bursts and concurrent identical retries run under `-race`. Eight retries of one envelope produce exactly one commit.
 
 ```bash
@@ -128,6 +132,8 @@ Exported entry points:
 - Key generation rate, pool size, and KMS delay are configuration knobs, not measurements of a QKD link.
 - SAE identity on the simulator is an `X-SAE-ID` header. A real KME authenticates the SAE, typically with mutual TLS, as ETSI GS QKD 014 requires HTTPS.
 - There is no Pix SPI, DICT, TIPS, ISO 20022 XML schema validation, or bank ledger. Instructions are a compact JSON subset used to exercise sealing, replay, and settlement.
+- Fallback leaves the hybrid suite altogether: a pure-PQC envelope also drops X25519 and Ed25519.
+- Each participant has one balance, whatever the currency of the instruction. Settled envelopes and idempotency keys stay in memory and are never pruned.
 - Amounts are `int64` minor units. The lab does not implement scheme limits, fraud checks, or pending/settled state machines.
 - This envelope is not a replacement for an audited TLS 1.3 stack, and it is not a certified cryptographic module.
 - CIRCL implements FIPS 203 and FIPS 204 in pure Go. That is useful for a portable lab; it is not a FIPS 140 validation.

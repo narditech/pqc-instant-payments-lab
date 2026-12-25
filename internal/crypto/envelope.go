@@ -2,6 +2,7 @@ package crypto
 
 import (
 	"crypto/ed25519"
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
@@ -175,9 +176,25 @@ func Seal(mode Mode, sender *Identity, recipient *PublicIdentity, plaintext []by
 	return env, nil
 }
 
+// Digest identifies one exact envelope, signatures included.
+func (e *Envelope) Digest() [sha256.Size]byte {
+	buf := e.aad()
+	for _, field := range [][]byte{e.Nonce, e.Ciphertext, e.Ed25519Sig, e.MLDSASig} {
+		buf = appendLenPrefixed(buf, field)
+	}
+	return sha256.Sum256(buf)
+}
+
 // Open verifies signatures, recovers the AES key, and decrypts the envelope.
 // Hybrid envelopes that carry a QKD key ID require the matching QKD key bytes.
 func Open(recipient *Identity, sender *PublicIdentity, env *Envelope, qkdKey []byte) ([]byte, error) {
+	return OpenWith(recipient, sender, env, func(string) ([]byte, error) { return qkdKey, nil })
+}
+
+// OpenWith is Open with the QKD key fetched on demand. fetch runs only for a
+// hybrid envelope whose signatures verified: a KME delivers each key once, so
+// an unauthenticated message must not be able to use one up.
+func OpenWith(recipient *Identity, sender *PublicIdentity, env *Envelope, fetch func(keyID string) ([]byte, error)) ([]byte, error) {
 	if recipient == nil || sender == nil || env == nil {
 		return nil, fmt.Errorf("recipient, sender, and envelope are required")
 	}
@@ -201,6 +218,10 @@ func Open(recipient *Identity, sender *PublicIdentity, env *Envelope, qkdKey []b
 	case ModePQC:
 		key, err = openPQC(recipient, env)
 	case ModeHybrid:
+		var qkdKey []byte
+		if qkdKey, err = fetch(env.QKDKeyID); err != nil {
+			return nil, err
+		}
 		key, err = openHybrid(recipient, sender, env, qkdKey)
 	default:
 		return nil, fmt.Errorf("unknown mode %q", env.Mode)

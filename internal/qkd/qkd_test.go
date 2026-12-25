@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"sync"
 	"testing"
 	"time"
 )
@@ -152,5 +153,43 @@ func TestSourceBatching(t *testing.T) {
 	}
 	if s.Stored() != 12 {
 		t.Fatalf("batch of 4 should leave 12, stored=%d", s.Stored())
+	}
+}
+
+func TestDecKeysDeliversEachKeyOnce(t *testing.T) {
+	s := startSim(t, SimulatorConfig{InitialKeys: 4, KeysPerSec: 0})
+	c := NewClient(s.URL(), "SAE-DEBTOR", time.Second)
+	ctx := context.Background()
+	enc, err := c.EncKeys(ctx, "SAE-CREDITOR", 1, 256)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids := []string{enc.Keys[0].KeyID}
+	if _, err := c.DecKeys(ctx, "SAE-DEBTOR", ids); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.DecKeys(ctx, "SAE-DEBTOR", ids); err == nil {
+		t.Fatal("the KME delivered the same key twice")
+	}
+}
+
+func TestSlowKMSDoesNotQueuePayments(t *testing.T) {
+	const timeout = 100 * time.Millisecond
+	s := startSim(t, SimulatorConfig{InitialKeys: 64, KeysPerSec: 0, ResponseDelay: 5 * timeout})
+	src := NewSource(NewClient(s.URL(), "SAE-DEBTOR", timeout), "SAE-CREDITOR", "SAE-DEBTOR", 8)
+	start := time.Now()
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := src.Take(context.Background()); err == nil {
+				t.Error("expected the KMS timeout")
+			}
+		}()
+	}
+	wg.Wait()
+	if took := time.Since(start); took > 3*timeout {
+		t.Fatalf("eight callers took %v, one timeout is %v", took, timeout)
 	}
 }
