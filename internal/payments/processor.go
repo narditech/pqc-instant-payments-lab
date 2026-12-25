@@ -27,11 +27,6 @@ const (
 // spend, and the post-quantum half of the lab would protect nothing.
 var ErrClassicalRefused = errors.New("classical envelope refused")
 
-// ErrQKDKeyUnavailable means the envelope is authentic but the recipient could
-// not get its QKD key. Nothing was settled, so the sender can seal the same
-// instruction again without QKD.
-var ErrQKDKeyUnavailable = errors.New("qkd_key_unavailable")
-
 // Settlement is the processor's record of one accepted instruction.
 type Settlement struct {
 	PaymentID      string      `json:"payment_id"`
@@ -162,6 +157,11 @@ func Seal(ctx context.Context, mode crypto.Mode, sender *crypto.Identity, recipi
 		return nil, "", fmt.Errorf("unknown mode %q", mode)
 	}
 }
+
+// ErrQKDKeyUnavailable means the envelope is authentic but the recipient could
+// not get its QKD key. Nothing was settled, so the sender can seal the same
+// instruction again without QKD.
+var ErrQKDKeyUnavailable = errors.New("qkd_key_unavailable")
 
 // Submit seals inst, delivers it, and returns the settlement. If the recipient
 // cannot get the QKD key, because the KMS failed after sealing, Submit seals the
