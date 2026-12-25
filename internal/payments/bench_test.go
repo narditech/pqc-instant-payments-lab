@@ -41,6 +41,7 @@ func benchmarkProcess(b *testing.B, mode crypto.Mode, keys int) {
 		"SAE-DEBTOR":   dPub,
 		"SAE-CREDITOR": cPub,
 	}, src)
+	proc.AllowClassical = true
 	proc.Credit("SAE-DEBTOR", int64(b.N)+10)
 	tel := &qkd.Telemetry{}
 	ctx := context.Background()

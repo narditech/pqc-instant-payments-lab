@@ -3,6 +3,7 @@ package payments
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -18,6 +19,11 @@ const (
 	PathFallbackExhausted = "pqc_fallback_exhausted"
 	PathFallbackError     = "pqc_fallback_error"
 )
+
+// ErrClassicalRefused rejects an envelope protected only by classical
+// cryptography. Without it, forging one Ed25519 signature would be enough to
+// spend, and the post-quantum half of the lab would protect nothing.
+var ErrClassicalRefused = errors.New("classical envelope refused")
 
 // Settlement is the processor's record of one accepted instruction.
 type Settlement struct {
@@ -45,6 +51,12 @@ type Processor struct {
 	Directory map[string]*crypto.PublicIdentity
 	QKD       *qkd.Source
 	Clock     func() time.Time
+
+	// AllowClassical accepts X25519 + Ed25519 envelopes. It is off by default:
+	// the sender chooses the suite, so a recipient that takes classical
+	// envelopes is only as strong as Ed25519, whatever honest senders use.
+	// The lab turns it on to measure the classical baseline.
+	AllowClassical bool
 
 	mu          sync.Mutex
 	byIdem      map[string]idemRecord
@@ -143,6 +155,9 @@ func Seal(ctx context.Context, mode crypto.Mode, sender *crypto.Identity, recipi
 func (p *Processor) Process(ctx context.Context, env *crypto.Envelope) (Settlement, error) {
 	if env == nil {
 		return Settlement{}, fmt.Errorf("envelope is required")
+	}
+	if env.Mode == crypto.ModeClassical && !p.AllowClassical {
+		return Settlement{}, ErrClassicalRefused
 	}
 	sender, ok := p.Directory[env.SenderID]
 	if !ok {

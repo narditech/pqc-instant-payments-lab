@@ -39,7 +39,7 @@ func main() {
 		samples = append(samples, s)
 	}
 
-	run("classical", crypto.ModeClassical, harness.Options{InitialKeys: 4, KeysPerSec: 0}, *warmup)
+	run("classical", crypto.ModeClassical, harness.Options{InitialKeys: 4, KeysPerSec: 0, AllowClassical: true}, *warmup)
 	run("pure-pqc", crypto.ModePQC, harness.Options{InitialKeys: 4, KeysPerSec: 0}, *warmup)
 	run("hybrid-qkd-healthy", crypto.ModeHybrid, harness.Options{
 		InitialKeys: 4096, MaxKeyCount: 8192, KeysPerSec: 1000, Batch: 16,
