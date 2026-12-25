@@ -44,7 +44,7 @@ func runDemo(args []string) int {
 	ctx := context.Background()
 	samples := make([]harness.Sample, 0, 4)
 
-	classic, err := harness.Start(harness.Options{InitialKeys: 8, KeysPerSec: 0})
+	classic, err := harness.Start(harness.Options{InitialKeys: 8, KeysPerSec: 0, AllowClassical: true})
 	if err != nil {
 		log.Fatal(err)
 	}

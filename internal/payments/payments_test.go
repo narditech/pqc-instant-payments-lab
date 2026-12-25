@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -59,6 +60,7 @@ func setup(t *testing.T, cfg qkd.SimulatorConfig, timeout time.Duration) *fixtur
 		"SAE-DEBTOR":   dPub,
 		"SAE-CREDITOR": cPub,
 	}, src)
+	proc.AllowClassical = true
 	proc.Credit("SAE-DEBTOR", 1_000_000)
 	return &fixture{debtor: debtor, creditor: creditor, dPub: dPub, cPub: cPub, kms: kms, src: src, proc: proc, tel: &qkd.Telemetry{}}
 }
@@ -122,6 +124,23 @@ func TestTamperedEnvelopeRejected(t *testing.T) {
 	}
 	if fx.proc.SettledCount() != 0 {
 		t.Fatal("tampered payments settled")
+	}
+}
+
+func TestClassicalEnvelopeRefusedByDefault(t *testing.T) {
+	fx := setup(t, qkd.SimulatorConfig{InitialKeys: 8, KeysPerSec: 0}, 0)
+	fx.proc.AllowClassical = false
+	// What a quantum attacker would hold: the Ed25519 key and nothing else.
+	forger := &crypto.Identity{ID: "SAE-DEBTOR", Ed25519: fx.debtor.Ed25519}
+	env, _, err := Seal(context.Background(), crypto.ModeClassical, forger, fx.cPub, sampleInst(1), nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.proc.Process(context.Background(), env); !errors.Is(err, ErrClassicalRefused) {
+		t.Fatalf("got %v, want the classical envelope refused", err)
+	}
+	if fx.proc.SettledCount() != 0 || fx.proc.Balance("SAE-DEBTOR") != 1_000_000 {
+		t.Fatal("a classical-only signature moved money")
 	}
 }
 
