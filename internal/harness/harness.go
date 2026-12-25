@@ -131,11 +131,7 @@ func (l *Lab) Pay(ctx context.Context, mode crypto.Mode, seq int) (payments.Sett
 		Timestamp:      time.Now().UTC(),
 	}
 	start := time.Now()
-	env, path, err := payments.Seal(ctx, mode, l.Debtor, l.CredPub, inst, l.Source, l.Telemetry)
-	if err != nil {
-		return payments.Settlement{}, nil, path, time.Since(start), err
-	}
-	st, err := l.Processor.Process(ctx, env)
+	st, env, path, err := payments.Submit(ctx, mode, l.Debtor, l.CredPub, inst, l.Source, l.Telemetry, l.Processor.Process)
 	return st, env, path, time.Since(start), err
 }
 

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"sync"
+	"time"
 )
 
 // ErrExhausted means the KMS had no keys left to deliver.
@@ -27,8 +28,15 @@ type Source struct {
 	Batch     int
 	SizeBits  int
 
-	mu    sync.Mutex
-	cache []Material
+	// Cooldown is how long Take answers with the last KMS error instead of
+	// calling again. Without it, every payment during an outage waits for the
+	// full client timeout, one after the other.
+	Cooldown time.Duration
+
+	mu        sync.Mutex
+	cache     []Material
+	downUntil time.Time
+	downErr   error
 }
 
 // NewSource builds a key source. Batch defaults to 8.
@@ -42,6 +50,7 @@ func NewSource(client *Client, slaveSAE, masterSAE string, batch int) *Source {
 		MasterSAE: masterSAE,
 		Batch:     batch,
 		SizeBits:  defaultKeySizeBits,
+		Cooldown:  time.Second,
 	}
 }
 
@@ -50,7 +59,13 @@ func (s *Source) Take(ctx context.Context) (*Material, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if len(s.cache) == 0 {
+		if time.Now().Before(s.downUntil) {
+			return nil, s.downErr
+		}
 		if err := s.refillLocked(ctx); err != nil {
+			if !isExhausted(err) && ctx.Err() == nil {
+				s.downUntil, s.downErr = time.Now().Add(s.Cooldown), err
+			}
 			return nil, err
 		}
 	}

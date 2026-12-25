@@ -271,13 +271,18 @@ func (s *Simulator) handleDecKeys(w http.ResponseWriter, r *http.Request, master
 	for _, id := range ids {
 		k, ok := s.issued[id]
 		if !ok {
-			writeAPIError(w, http.StatusBadRequest, "unknown key_ID")
+			writeAPIError(w, http.StatusBadRequest, "one or more keys specified are not found on KME")
 			return
 		}
 		out.Keys = append(out.Keys, Key{
 			KeyID: k.id,
 			Key:   base64.StdEncoding.EncodeToString(k.raw),
 		})
+	}
+	// ETSI GS QKD 014 clause 5.4: keys provided to the SAE are removed from the
+	// pool. The same key_ID cannot be fetched twice.
+	for _, id := range ids {
+		delete(s.issued, id)
 	}
 	writeJSON(w, http.StatusOK, out)
 }
