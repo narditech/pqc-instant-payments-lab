@@ -35,6 +35,8 @@ hybrid    : X25519 + ML-KEM-768 + QKD    + Ed25519 + ML-DSA-65 + AES-256-GCM
 fallback  : pure PQC, when QKD cannot supply a key in time
 ```
 
+The sender chooses the suite, so the recipient sets the floor: the settlement processor refuses classical envelopes unless `AllowClassical` is set, and only the baseline measurements set it. Otherwise one forged Ed25519 signature would be enough to spend.
+
 Hybrid HKDF input is `X25519_ss || ML-KEM_ss || QKD_key`. The QKD `key_ID` travels in the envelope; the key bytes do not. AES-GCM AAD covers version, mode, identities, KEM material, and the QKD key ID. Signatures cover AAD, nonce, and ciphertext.
 
 ## Quickstart
@@ -91,6 +93,7 @@ These numbers describe this process on this machine. They are not a capacity cla
 ## Failure modes the tests cover
 
 - Valid round-trip in classical, pure PQC, and hybrid.
+- A classical-only envelope is refused by default, even with a valid Ed25519 signature.
 - Tampered ciphertext and tampered signatures are rejected; nothing is settled.
 - Idempotent retry returns the original settlement and does not move the balance twice.
 - Same idempotency key with a different amount is `idempotency_key_conflict`.

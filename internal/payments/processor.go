@@ -22,6 +22,11 @@ const (
 	PathResealed          = "pqc_resealed"
 )
 
+// ErrClassicalRefused rejects an envelope protected only by classical
+// cryptography. Without it, forging one Ed25519 signature would be enough to
+// spend, and the post-quantum half of the lab would protect nothing.
+var ErrClassicalRefused = errors.New("classical envelope refused")
+
 // ErrQKDKeyUnavailable means the envelope is authentic but the recipient could
 // not get its QKD key. Nothing was settled, so the sender can seal the same
 // instruction again without QKD.
@@ -53,6 +58,12 @@ type Processor struct {
 	Directory map[string]*crypto.PublicIdentity
 	QKD       *qkd.Source
 	Clock     func() time.Time
+
+	// AllowClassical accepts X25519 + Ed25519 envelopes. It is off by default:
+	// the sender chooses the suite, so a recipient that takes classical
+	// envelopes is only as strong as Ed25519, whatever honest senders use.
+	// The lab turns it on to measure the classical baseline.
+	AllowClassical bool
 
 	mu          sync.Mutex
 	byEnvelope  map[[sha256.Size]byte]Settlement
@@ -224,6 +235,9 @@ func (p *Processor) fetchKey(ctx context.Context, keyID string) ([]byte, error) 
 func (p *Processor) Process(ctx context.Context, env *crypto.Envelope) (Settlement, error) {
 	if env == nil {
 		return Settlement{}, fmt.Errorf("envelope is required")
+	}
+	if env.Mode == crypto.ModeClassical && !p.AllowClassical {
+		return Settlement{}, ErrClassicalRefused
 	}
 	sender, ok := p.Directory[env.SenderID]
 	if !ok {

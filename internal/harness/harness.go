@@ -40,6 +40,8 @@ type Options struct {
 	KMSTimeout    time.Duration
 	ResponseDelay time.Duration
 	OpenBalance   int64
+	// AllowClassical lets the classical baseline settle. See payments.Processor.
+	AllowClassical bool
 }
 
 // Start builds identities, starts the simulator, and wires the processor.
@@ -93,6 +95,7 @@ func Start(opts Options) (*Lab, error) {
 		CreditorID: cPub,
 	}
 	proc := payments.NewProcessor(creditor, dir, src)
+	proc.AllowClassical = opts.AllowClassical
 	proc.Credit(DebtorID, opts.OpenBalance)
 	proc.Credit(CreditorID, 0)
 
